@@ -8,7 +8,7 @@ flowchart LR
     B -->|GET OData V4<br/>Bearer token| C[ZSD_EXPENSES_API<br/>ExpenseReport · ExpenseItem<br/>ExpenseAttachment]
     B -.->|login 1ª vez<br/>refresh token| D[XSUAA<br/>BTP trial]
     C --> E[(BO ZI_EXP_HEADER)]
-    B -->|descargar_fichero| F[📁 ClaudeOutputs\Justificantes<br/>Informe_N\PosX_AdjY_nombre]
+    B -.->|descargar_fichero<br/>solo si guardar=true| F[📁 ClaudeOutputs\Justificantes<br/>Informe_N\PosX_AdjY_nombre]
 ```
 
 | Herramienta | Qué hace | Escribe |
@@ -16,7 +16,7 @@ flowchart LR
 | `buscar_informes_gastos` | Cabeceras filtradas por id, cliente, estado y fechas | ❌ No |
 | `ver_posiciones_informe` | Posiciones de un informe + total por moneda | ❌ No |
 | `listar_ficheros_informe` | Adjuntos de un informe (o de una posición), sin contenido | ❌ No |
-| `descargar_fichero` | Un adjunto: imagen (o 1ª página del PDF) visible en el chat + copia en `Justificantes` | ❌ No en SAP · ✅ en disco local |
+| `descargar_fichero` | Un adjunto: imagen (o 1ª página del PDF) visible en el chat. Copia en `Justificantes` **solo si se pide guardar** | ❌ No en SAP · solo con `guardar=true` en disco local |
 
 ---
 
