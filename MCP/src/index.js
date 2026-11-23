@@ -2,12 +2,16 @@
 // Herramientas:
 //   - buscar_informes_gastos -> GET ExpenseReport (cabecera)
 //   - ver_posiciones_informe -> GET ExpenseItem   (posiciones de un informe)
+//   - listar_ficheros_informe -> GET ExpenseAttachment (metadatos de los adjuntos)
+//   - descargar_fichero      -> GET ExpenseAttachment(...)/AttachmentContent (binario)
 //
 // Importante: en un servidor MCP por stdio, la salida estándar (stdout) es
 // el canal del protocolo. Los mensajes de log van siempre por console.error.
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import fs from "node:fs/promises";
+import path from "node:path";
 import { config } from "./config.js";
 import { getAccessToken, invalidateAccessToken } from "./auth.js";
 
@@ -75,12 +79,12 @@ function buildUrl(entity, { select, filters, orderby, top }) {
   return `${config.serviceUrl}${entity}?${params.toString().replace(/\+/g, "%20")}`;
 }
 
-async function odataGet(url) {
+async function odataRequest(url, accept) {
   for (let attempt = 1; attempt <= 2; attempt++) {
     const token = await getAccessToken();
     const res = await fetch(url, {
       method: "GET", // único verbo que usa este servidor
-      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+      headers: { Authorization: `Bearer ${token}`, Accept: accept },
       redirect: "manual",
     });
     if (res.status === 401 && attempt === 1) {
@@ -94,8 +98,71 @@ async function odataGet(url) {
       const text = await res.text();
       throw new Error(`Error OData (${res.status}): ${text.slice(0, 500)}`);
     }
-    return res.json();
+    return res;
   }
+}
+
+async function odataGet(url) {
+  return (await odataRequest(url, "application/json")).json();
+}
+
+// Contenido binario (stream de un adjunto)
+async function odataGetBinary(url) {
+  const res = await odataRequest(url, "*/*");
+  return {
+    buffer: Buffer.from(await res.arrayBuffer()),
+    contentType: res.headers.get("content-type") ?? "",
+  };
+}
+
+// ---------- adjuntos ----------
+const ATTACH_ENTITY = "ExpenseAttachment"; // nombre del entity set de ZC_EXPAPI_ATTACH en el servicio
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;   // imágenes más grandes: solo se guardan en disco
+const MAX_FILE_BYTES = 20 * 1024 * 1024;   // límite de descarga
+const sizeText = (b) =>
+  b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1048576).toFixed(1)} MB`;
+const PDF_SCALE = 1.5;                     // resolución de la vista previa del PDF
+
+// Primera página de un PDF como PNG (vista previa para el chat).
+// pdf-to-img se carga solo cuando hace falta: si no está instalado, se devuelve null
+// y el servidor sigue funcionando (el PDF queda guardado en disco igual).
+async function pdfFirstPageToPng(buffer) {
+  try {
+    const { pdf } = await import("pdf-to-img");
+    const doc = await pdf(buffer, { scale: PDF_SCALE });
+    return { png: await doc.getPage(1), pages: doc.length };
+  } catch (e) {
+    console.error(`[pdf-preview] ${e.message}`);
+    return null;
+  }
+}
+
+// El nombre viene de los datos: se quita cualquier ruta y los caracteres no válidos en Windows
+const safeFileName = (n) =>
+  path.basename(String(n || "fichero")).replace(/[<>:"/\\|?*\x00-\x1F]/g, "_").trim() || "fichero";
+
+// Adjuntos de un informe (y opcionalmente de una posición), con las claves tal como vienen de SAP
+async function readAttachments(rawReportId, rawItemId) {
+  const data = await odataGet(buildUrl(ATTACH_ENTITY, {
+    select: "ReportId,ItemId,AttachId,FileName,MimeType,Description,LastChangedAt",
+    filters: [reportIdFilter(rawReportId)],
+    orderby: "ItemId asc,AttachId asc",
+    top: 200,
+  }));
+  const wantedId = toReportId(rawReportId);
+  const wantedItem = rawItemId ? stripZeros(rawItemId) : null;
+  return (data.value ?? []).filter((a) =>
+    stripZeros(a.ReportId ?? "") === wantedId &&
+    (!wantedItem || stripZeros(a.ItemId ?? "") === wantedItem)
+  );
+}
+
+// URL del contenido con las claves exactas (relleno incluido) devueltas por SAP
+function attachmentContentUrl(a) {
+  const key = (v) => (typeof v === "number" ? String(v) : encodeURIComponent(quote(v)));
+  const keys = `ReportId=${key(a.ReportId)},ItemId=${key(a.ItemId)},AttachId=${key(a.AttachId)}`;
+  const client = config.sapClient ? `?sap-client=${encodeURIComponent(config.sapClient)}` : "";
+  return `${config.serviceUrl}${ATTACH_ENTITY}(${keys})/AttachmentContent${client}`;
 }
 
 const ok = (text) => ({ content: [{ type: "text", text }] });
@@ -105,7 +172,7 @@ const fail = (tool, e) => {
 };
 
 // ---------- servidor MCP ----------
-const server = new McpServer({ name: "zexpense2", version: "0.2.0" });
+const server = new McpServer({ name: "zexpense2", version: "0.4.0" });
 
 // ===== Herramienta 1: cabeceras =====
 server.registerTool(
@@ -228,5 +295,126 @@ server.registerTool(
   }
 );
 
+// ===== Herramienta 3: lista de ficheros (adjuntos) de un informe =====
+server.registerTool(
+  "listar_ficheros_informe",
+  {
+    title: "Listar ficheros de un informe de gastos",
+    description:
+      "Lista los ficheros adjuntos (justificantes) de las posiciones de UN informe de gastos de SAP (app ZEXPENSE2): " +
+      "posición, id de adjunto, nombre, tipo MIME y descripción. No descarga el contenido. " +
+      "Usala cuando el usuario pida los ficheros, adjuntos o justificantes de un informe o de una posición; " +
+      "después usá descargar_fichero para cada fichero que haya que mostrar. " +
+      "Solo lee datos, no modifica nada.",
+    inputSchema: {
+      id_informe: z.string().min(1).max(REPORT_ID_LENGTH)
+        .describe("ID del informe, por ejemplo '8'"),
+      id_posicion: z.string().max(10).optional()
+        .describe("Opcional: solo los adjuntos de esta posición, por ejemplo '1'"),
+    },
+    annotations: READ_ONLY,
+  },
+  async (args) => {
+    try {
+      const adjuntos = (await readAttachments(args.id_informe, args.id_posicion))
+        .map(({ ReportId, ...a }) => ({
+          ...a,
+          ItemId: stripZeros(a.ItemId ?? ""),
+          AttachId: stripZeros(a.AttachId ?? ""),
+        }));
+
+      const wantedId = toReportId(args.id_informe);
+      const ambito = args.id_posicion ? ` (posición ${stripZeros(args.id_posicion)})` : "";
+      if (!adjuntos.length) {
+        return ok(`El informe ${wantedId}${ambito} no tiene ficheros adjuntos (o no existe).`);
+      }
+      return ok(
+        `Informe ${wantedId}${ambito}: ${adjuntos.length} fichero(s).\n` +
+        JSON.stringify(adjuntos, null, 2)
+      );
+    } catch (e) {
+      return fail("listar_ficheros_informe", e);
+    }
+  }
+);
+
+// ===== Herramienta 4: descargar un fichero =====
+server.registerTool(
+  "descargar_fichero",
+  {
+    title: "Descargar un fichero de una posición",
+    description:
+      "Descarga UN fichero adjunto de una posición de un informe de gastos de SAP (app ZEXPENSE2). " +
+      "Lo guarda en la carpeta local de justificantes y devuelve la ruta; si es una imagen (jpg, png...) " +
+      "también la devuelve, y si es un PDF devuelve su primera página como imagen, para verlo y poder comparar " +
+      "importe, fecha y proveedor con la posición. " +
+      "Los ids salen de listar_ficheros_informe. Solo lee datos de SAP, no modifica nada.",
+    inputSchema: {
+      id_informe: z.string().min(1).max(REPORT_ID_LENGTH)
+        .describe("ID del informe, por ejemplo '8'"),
+      id_posicion: z.string().min(1).max(10)
+        .describe("ID de la posición, por ejemplo '1'"),
+      id_adjunto: z.string().min(1).max(10)
+        .describe("ID del adjunto, por ejemplo '1'"),
+    },
+    annotations: READ_ONLY,
+  },
+  async (args) => {
+    try {
+      // Se buscan las claves reales (con su relleno) en vez de construirlas a mano
+      const wantedAttach = stripZeros(args.id_adjunto);
+      const adj = (await readAttachments(args.id_informe, args.id_posicion))
+        .find((a) => stripZeros(a.AttachId ?? "") === wantedAttach);
+      if (!adj) {
+        return ok(`No existe el adjunto ${wantedAttach} en la posición ${stripZeros(args.id_posicion)} del informe ${toReportId(args.id_informe)}.`);
+      }
+
+      const { buffer, contentType } = await odataGetBinary(attachmentContentUrl(adj));
+      if (!buffer.length) return ok(`El adjunto ${adj.FileName} está vacío.`);
+      if (buffer.length > MAX_FILE_BYTES) {
+        return ok(`El adjunto ${adj.FileName} ocupa ${sizeText(buffer.length)}; el límite es ${sizeText(MAX_FILE_BYTES)}.`);
+      }
+
+      const reportId = stripZeros(adj.ReportId);
+      const itemId = stripZeros(adj.ItemId);
+      const attachId = stripZeros(adj.AttachId);
+      const mime = (adj.MimeType || contentType || "application/octet-stream").split(";")[0].trim().toLowerCase();
+
+      const folder = path.join(config.filesDir, `Informe_${reportId}`);
+      await fs.mkdir(folder, { recursive: true });
+      const file = path.join(folder, `Pos${itemId}_Adj${attachId}_${safeFileName(adj.FileName)}`);
+      await fs.writeFile(file, buffer);
+
+      const resumen = {
+        ItemId: itemId,
+        AttachId: attachId,
+        FileName: adj.FileName,
+        MimeType: mime,
+        Description: adj.Description,
+        Tamano: sizeText(buffer.length),
+        GuardadoEn: file,
+      };
+      const content = [{ type: "text", text: `Fichero descargado.\n${JSON.stringify(resumen, null, 2)}` }];
+
+      if (mime.startsWith("image/") && buffer.length <= MAX_IMAGE_BYTES) {
+        content.push({ type: "image", data: buffer.toString("base64"), mimeType: mime });
+      } else if (mime.startsWith("image/")) {
+        content[0].text += `\nImagen demasiado grande para mostrarla (${sizeText(buffer.length)}); abrila desde la ruta.`;
+      } else if (mime === "application/pdf") {
+        const preview = await pdfFirstPageToPng(buffer);
+        if (preview && preview.png.length <= MAX_IMAGE_BYTES) {
+          content[0].text += `\nPDF de ${preview.pages} página(s): se adjunta la página 1 como imagen.`;
+          content.push({ type: "image", data: preview.png.toString("base64"), mimeType: "image/png" });
+        } else {
+          content[0].text += "\nNo se pudo generar la vista previa del PDF; abrilo desde la ruta.";
+        }
+      }
+      return { content };
+    } catch (e) {
+      return fail("descargar_fichero", e);
+    }
+  }
+);
+
 await server.connect(new StdioServerTransport());
-console.error("[zexpense2-mcp] Servidor MCP listo (solo lectura, 2 herramientas).");
+console.error("[zexpense2-mcp] Servidor MCP listo (solo lectura, 4 herramientas).");

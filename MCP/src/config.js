@@ -30,4 +30,6 @@ export const config = {
   serviceUrl: required("SERVICE_URL").replace(/\/?$/, "/"),
   sapClient: process.env.SAP_CLIENT?.trim() || "",
   tokensFile: path.join(ROOT, ".tokens.json"),
+  // Carpeta donde se guardan los justificantes descargados (por defecto ClaudeOutputs\Justificantes)
+  filesDir: process.env.FILES_DIR?.trim() || path.join(ROOT, "..", "Justificantes"),
 };
